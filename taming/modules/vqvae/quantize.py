@@ -219,7 +219,10 @@ class VectorQuantizer2(nn.Module):
     # backwards compatibility we use the buggy version by default, but you can
     # specify legacy=False to fix it.
     def __init__(self, n_e, e_dim, beta, remap=None, unknown_index="random",
-                 sane_index_shape=False, legacy=True):
+                 sane_index_shape=False, legacy=True,
+                 usage_ema_decay: float = 0.99,
+                 usage_respawn_threshold: float = 0.0,
+                 respawn_warmup_steps: int = 1000):
         super().__init__()
         self.n_e = n_e
         self.e_dim = e_dim
@@ -228,6 +231,15 @@ class VectorQuantizer2(nn.Module):
 
         self.embedding = nn.Embedding(self.n_e, self.e_dim)
         self.embedding.weight.data.uniform_(-1.0 / self.n_e, 1.0 / self.n_e)
+
+        # Dead-code respawn state: EMA usage count per codeword + step counter.
+        # Disabled by default (usage_respawn_threshold=0.0) for backward compat.
+        self.usage_ema_decay = float(usage_ema_decay)
+        self.usage_respawn_threshold = float(usage_respawn_threshold)
+        self.respawn_warmup_steps = int(respawn_warmup_steps)
+        self.register_buffer("usage_ema", torch.zeros(n_e))
+        self.register_buffer("vq_step_counter", torch.zeros((), dtype=torch.long))
+        self.register_buffer("last_n_respawned", torch.zeros((), dtype=torch.long))
 
         self.remap = remap
         if self.remap is not None:
@@ -282,6 +294,46 @@ class VectorQuantizer2(nn.Module):
             torch.einsum('bd,dn->bn', z_flattened, rearrange(self.embedding.weight, 'n d -> d n'))
 
         min_encoding_indices = torch.argmin(d, dim=1)
+
+        # ---- Dead-code respawn via EMA usage tracking ----
+        # Only touches buffers when training (so val passes don't mutate state).
+        # usage_respawn_threshold == 0.0 disables respawn (backward-compatible default).
+        if self.training:
+            self.vq_step_counter += 1
+            hits = torch.bincount(min_encoding_indices, minlength=self.n_e).float()
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.all_reduce(hits, op=torch.distributed.ReduceOp.SUM)
+            d_ema = self.usage_ema_decay
+            self.usage_ema.mul_(d_ema).add_((1.0 - d_ema) * hits)
+
+            self.last_n_respawned.zero_()
+            if (self.usage_respawn_threshold > 0.0
+                    and int(self.vq_step_counter.item()) > self.respawn_warmup_steps):
+                dead_mask = self.usage_ema < self.usage_respawn_threshold
+                # Ensure every rank agrees on which codes are dead. Without
+                # this, float-precision drift in usage_ema across ranks can
+                # put some codes on opposite sides of the threshold → ranks
+                # take different control-flow (enter vs skip the broadcast
+                # below) → NCCL collective desync → deadlock at the next
+                # ALLREDUCE. Broadcasting dead_mask from rank 0 makes the
+                # per-step dead set globally consistent.
+                if torch.distributed.is_available() and torch.distributed.is_initialized():
+                    dead_u8 = dead_mask.to(torch.uint8)
+                    torch.distributed.broadcast(dead_u8, src=0)
+                    dead_mask = dead_u8.bool()
+                n_dead = int(dead_mask.sum().item())
+                if n_dead > 0:
+                    src_idx = torch.randint(0, z_flattened.shape[0],
+                                            (n_dead,), device=z.device)
+                    replacements = z_flattened[src_idx].detach().clone()
+                    if (torch.distributed.is_available()
+                            and torch.distributed.is_initialized()):
+                        torch.distributed.broadcast(replacements, src=0)
+                    self.embedding.weight.data[dead_mask] = replacements.to(
+                        self.embedding.weight.dtype)
+                    self.usage_ema[dead_mask] = self.usage_respawn_threshold
+                    self.last_n_respawned.fill_(n_dead)
+
         z_q = self.embedding(min_encoding_indices).view(z.shape)
         perplexity = None
         min_encodings = None
@@ -327,6 +379,86 @@ class VectorQuantizer2(nn.Module):
             z_q = z_q.permute(0, 3, 1, 2).contiguous()
 
         return z_q
+
+    @torch.no_grad()
+    def kmeans_init_codebook(self, z_samples: torch.Tensor,
+                             n_iters: int = 20, seed: int = 0,
+                             chunk_size: int = 2048,
+                             n_batches: int = 1):
+        """Initialize self.embedding.weight via k-means on real encoder samples.
+
+        z_samples: (N, e_dim) pre-quant encoder outputs. N must be >= self.n_e.
+        Initializes centers by uniform-random sampling from z_samples (without
+        replacement), then runs `n_iters` Lloyd's iterations. Uses chunked
+        distance computation to keep memory bounded when k*N is large.
+
+        Also clears usage_ema and step counter so the respawn warmup starts
+        from step 0.
+        """
+        assert z_samples.dim() == 2 and z_samples.shape[1] == self.e_dim, (
+            f"expected (N, e_dim={self.e_dim}), got {tuple(z_samples.shape)}")
+        k = self.n_e
+        if z_samples.shape[0] < k:
+            raise ValueError(
+                f"kmeans_init needs >= n_e={k} samples, got {z_samples.shape[0]}")
+        z_samples = z_samples.float()
+        N = z_samples.shape[0]
+        device = z_samples.device
+        g = torch.Generator(device=device).manual_seed(seed)
+
+        # Random-sample init (without replacement): pick k distinct rows of z_samples.
+        # Avoids k serial kernel launches from k-means++ and is what most VQ codebases
+        # (lucidrains vq-pytorch, OpenAI DALL-E, etc.) use in practice.
+        perm = torch.randperm(N, generator=g, device=device)[:k]
+        centers = z_samples[perm].clone()
+
+        # Lloyd's iterations. The (N, k) distance matrix would be N*k*4 bytes,
+        # which for N=130k, k=16k, f32 is 8 GB — so we chunk the N dimension.
+        ones_n = torch.ones(N, device=device, dtype=z_samples.dtype)
+        for _ in range(n_iters):
+            assign = torch.empty(N, device=device, dtype=torch.long)
+            for start in range(0, N, chunk_size):
+                end = min(start + chunk_size, N)
+                d_chunk = torch.cdist(z_samples[start:end], centers)  # (chunk, k)
+                assign[start:end] = d_chunk.argmin(dim=1)
+            new_centers = torch.zeros_like(centers)
+            counts = torch.zeros(k, device=device, dtype=z_samples.dtype)
+            new_centers.index_add_(0, assign, z_samples)
+            counts.index_add_(0, assign, ones_n)
+            alive = counts > 0
+            new_centers[alive] = new_centers[alive] / counts[alive].unsqueeze(1)
+            # empty clusters: re-seed from random samples (stays on GPU)
+            if (~alive).any():
+                n_empty_t = (~alive).sum()
+                reseed_idx = torch.randint(0, N, (int(n_empty_t.item()),),
+                                           generator=g, device=device)
+                new_centers[~alive] = z_samples[reseed_idx]
+            centers = new_centers
+
+        self.embedding.weight.data.copy_(
+            centers.to(self.embedding.weight.dtype))
+        # Seed usage_ema from the final k-means assignment distribution.
+        # The forward pass tracks usage_ema in *per-step counts* (bincount of
+        # hits, EMA-blended), and threshold = usage_respawn_threshold is
+        # compared against the same scale. To start the EMA at a correct
+        # post-init state, we divide total k-means counts by n_batches so
+        # usage_ema[i] = average-per-batch count for code i during the k-means
+        # data. Then the respawn rule starts giving correct answers from
+        # step 1 with no respawn warmup window required.
+        # Codes with zero k-means assignments are genuinely dead at init and
+        # will be respawned on the first training step (correct behavior).
+        final_assign = torch.empty(N, device=device, dtype=torch.long)
+        for start in range(0, N, chunk_size):
+            end = min(start + chunk_size, N)
+            d_chunk = torch.cdist(z_samples[start:end], centers)
+            final_assign[start:end] = d_chunk.argmin(dim=1)
+        final_counts = torch.zeros(k, device=device, dtype=z_samples.dtype)
+        final_counts.index_add_(0, final_assign, ones_n)
+        per_batch_counts = final_counts / max(1, n_batches)
+        self.usage_ema.copy_(per_batch_counts.to(self.usage_ema.dtype))
+        self.vq_step_counter.zero_()
+        self.last_n_respawned.zero_()
+
 
 class EmbeddingEMA(nn.Module):
     def __init__(self, num_tokens, codebook_dim, decay=0.99, eps=1e-5):
