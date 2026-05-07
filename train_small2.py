@@ -229,7 +229,11 @@ def main():
     ap.add_argument("--log_every", type=int, default=50)
     ap.add_argument("--image_every", type=int, default=500)
     ap.add_argument("--ckpt_every", type=int, default=5000)
+    ap.add_argument("--ckpt_steps", type=int, nargs="*", default=[],
+                    help="additional specific steps at which to save checkpoints")
     ap.add_argument("--eff_dim_every", type=int, default=100)
+    ap.add_argument("--beta", type=float, default=None,
+                    help="override VQ commitment loss beta (default: use model's 0.25)")
     ap.add_argument("--split_dir", type=str, default=None,
                     help="directory with train_idx.npy and val_idx.npy to restrict rows")
     ap.add_argument("--fid_every_val", type=int, default=1,
@@ -254,6 +258,7 @@ def main():
     ap.add_argument("--lr_min_ratio", type=float, default=0.1,
                     help="decay floor as a fraction of peak LR (e.g. 0.1 = cosine from 1.0 to 0.1)")
     args = ap.parse_args()
+    ckpt_steps_set = set(args.ckpt_steps)
 
     rank, world, local_rank, ddp = ddp_setup()
     device = torch.device(f"cuda:{local_rank}")
@@ -329,6 +334,12 @@ def main():
         get_module = lambda: model
 
     n_params = sum(p.numel() for p in get_module().parameters())
+    if args.beta is not None:
+        quantize = getattr(get_module(), "quantize", None)
+        if quantize is not None and hasattr(quantize, "beta"):
+            quantize.beta = args.beta
+            if is_main(rank):
+                print(f"[beta] overridden to {args.beta}")
     if is_main(rank):
         print(f"[model] total params = {n_params/1e6:.2f}M")
 
@@ -750,7 +761,7 @@ def main():
                             print(f"[best] new best val/rec_loss={best_val_rec_loss:.4f} "
                                   f"@ step {step} -> saved best.pt", flush=True)
 
-            if step % args.ckpt_every == 0:
+            if step % args.ckpt_every == 0 or step in ckpt_steps_set:
                 # All ranks gather their CUDA RNG state (collective; must run on every rank).
                 if ddp:
                     local_cuda_rng = torch.cuda.get_rng_state(local_rank).to(device)
